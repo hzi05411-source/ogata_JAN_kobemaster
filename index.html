@@ -7,8 +7,10 @@
   <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" type="text/javascript"></script>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 12px; background: #f0f2f5; color: #333; }
-    h2 { text-align: center; font-size: 18px; margin: 5px 0 8px; }
-    #data-status { text-align: center; font-size: 12px; color: #666; margin-bottom: 8px; }
+    h2 { text-align: center; font-size: 18px; margin: 5px 0 6px; }
+    .status-bar { display: flex; justify-content: center; align-items: center; gap: 10px; font-size: 12px; color: #666; margin-bottom: 8px; }
+    .sync-btn { padding: 4px 10px; font-size: 11px; background: #fff; border: 1px solid #ccc; border-radius: 4px; color: #333; cursor: pointer; }
+    .sync-btn:active { background: #e2e6ea; }
     #reader { width: 100%; max-width: 400px; margin: 0 auto; background: #000; border-radius: 10px; overflow: hidden; }
     
     .manual-search { max-width: 450px; margin: 12px auto 0; display: flex; gap: 8px; }
@@ -33,7 +35,10 @@
 <body>
 
   <h2>JANコード 高速商品照会</h2>
-  <div id="data-status">マスタデータ読み込み中...</div>
+  <div class="status-bar">
+    <span id="data-status">準備中...</span>
+    <button type="button" class="sync-btn" onclick="fetchFromGAS(true)">🔄 マスタ最新化</button>
+  </div>
   <div id="reader"></div>
 
   <div class="manual-search">
@@ -50,56 +55,103 @@
     const statusDiv = document.getElementById("data-status");
     const manualInput = document.getElementById("manual-jan");
     
-    let productMaster = {}; // 全商品データを保持するメモリ
+    let productMaster = {};
     let isMasterLoaded = false;
     let lastScannedJan = "";
     let lastScanTime = 0;
 
-    // 1. ページ起動時にGASから全マスタを一括取得
-    function loadMasterData() {
+    // --- iPhone内データベース(IndexedDB)の操作関数 ---
+    function openDB() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open("JanMasterDB", 1);
+        req.onupgradeneeded = e => e.target.result.createObjectStore("store");
+        req.onsuccess = e => resolve(e.target.result);
+        req.onerror = e => reject(e);
+      });
+    }
+
+    async function saveToLocalDB(items) {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction("store", "readwrite");
+        tx.objectStore("store").put(items, "masterData");
+        tx.oncomplete = () => resolve();
+        tx.onerror = e => reject(e);
+      });
+    }
+
+    async function loadFromLocalDB() {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction("store", "readonly");
+        const req = tx.objectStore("store").get("masterData");
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = e => reject(e);
+      });
+    }
+
+    // --- 起動時のデータ読み込み処理 ---
+    async function initMasterData() {
+      try {
+        const cached = await loadFromLocalDB();
+        if (cached && Object.keys(cached).length > 0) {
+          productMaster = cached;
+          isMasterLoaded = true;
+          const count = Object.keys(productMaster).length;
+          statusDiv.innerHTML = `<span style="color:#137333;">● 高速待機中（${count}件）</span>`;
+          return; // ローカルにあれば通信せず即完了！
+        }
+      } catch (e) {
+        console.log("DB読み込みスキップ", e);
+      }
+      // 初回のみGASから取得
+      fetchFromGAS(false);
+    }
+
+    // --- GASから最新データを取得してiPhone内に保存 ---
+    function fetchFromGAS(isManualSync) {
+      statusDiv.innerHTML = `<span style="color:#d97706;">⏳ マスタ取得中...</span>`;
       fetch(GAS_API_URL)
         .then(res => res.json())
-        .then(data => {
+        .then(async data => {
           if (data.status === "success") {
             productMaster = data.items;
             isMasterLoaded = true;
+            await saveToLocalDB(productMaster);
             const count = Object.keys(productMaster).length;
-            statusDiv.innerHTML = `<span style="color:#137333;">● マスタ準備完了（${count}件）</span>`;
+            statusDiv.innerHTML = `<span style="color:#137333;">● 最新化完了（${count}件）</span>`;
+            if (isManualSync) alert(`最新の商品マスタ（${count}件）を保存しました！`);
           } else {
             statusDiv.innerHTML = `<span style="color:red;">データ取得エラー</span>`;
           }
         })
         .catch(() => {
-          statusDiv.innerHTML = `<span style="color:red;">通信エラー（再読み込みしてください）</span>`;
+          statusDiv.innerHTML = `<span style="color:red;">通信エラー</span>`;
         });
     }
 
-    // 2. カメラ起動（停止せず連続スキャン可能に高速化）
+    // --- カメラ起動 ---
     function startScanner() {
       const html5QrCode = new Html5Qrcode("reader");
       const config = {
-        fps: 15, // 読み取り速度を向上
+        fps: 15,
         qrbox: { width: 260, height: 110 },
         formatsToSupport: [ Html5QrcodeSupportedFormats.EAN_13, Html5QrcodeSupportedFormats.EAN_8 ]
       };
 
       html5QrCode.start({ facingMode: "environment" }, config, (decodedText) => {
         const now = Date.now();
-        // 同じJANコードの連続誤反応を1.5秒間ガード
         if (decodedText === lastScannedJan && now - lastScanTime < 1500) return;
         
         lastScannedJan = decodedText;
         lastScanTime = now;
         manualInput.value = decodedText;
-        
-        // 読み取った瞬間にiPhone内で即検索・表示！
         showProduct(decodedText);
       }).catch(err => {
         resultDiv.innerHTML = `<div class="status-msg" style="color:red;">カメラ起動エラー: ${err}</div>`;
       });
     }
 
-    // 3. 手入力検索
     function searchManual() {
       const jan = manualInput.value.trim();
       if (!jan) return;
@@ -111,41 +163,40 @@
       if (e.key === "Enter") searchManual();
     });
 
-    // 4. iPhone内のメモリから一瞬で検索して表示する処理（通信なし・0.01秒）
+    // --- 配列データから高速表示 ---
     function showProduct(janCode) {
       if (!isMasterLoaded) {
-        resultDiv.innerHTML = `<div class="status-msg">マスタデータ読み込み中です。数秒後にお試しください...</div>`;
+        resultDiv.innerHTML = `<div class="status-msg">初回マスタ読み込み中です。数秒お待ちください...</div>`;
         return;
       }
 
-      const item = productMaster[janCode];
-      if (item) {
-        const expiryText = (item.expiryValue !== "" && item.expiryValue !== null)
-          ? `${item.expiryValue} ${item.expiryUnit || ""}` : "-";
-        const displayText = (item.displayPeriod !== "" && item.displayPeriod !== null)
-          ? `${item.displayPeriod} ${item.displayUnit || ""}` : "-";
+      const row = productMaster[janCode];
+      if (row) {
+        // 配列の順番: [0:SKU, 1:商品名, 2:大分類, 3:税率, 4:期限数, 5:期限単位, 6:発注単位, 7:ランク, 8:陳列数, 9:陳列単位, 10:LT, 11:発注可否, 12:入数, 13:温度帯, 14:商品性格]
+        const expiryText = (row[4] !== "" && row[4] !== null) ? `${row[4]} ${row[5] || ""}` : "-";
+        const displayText = (row[8] !== "" && row[8] !== null) ? `${row[8]} ${row[9] || ""}` : "-";
 
-        const isNg = /不可|停止|×|✕|NG|0|禁止/.test(String(item.orderAvailable));
+        const isNg = /不可|停止|×|✕|NG|0|禁止/.test(String(row[11]));
         const orderBadgeClass = isNg ? "badge-ng" : "badge-ok";
 
-        const taxText = (item.taxRate !== "" && item.taxRate !== null)
-          ? (String(item.taxRate).includes("%") ? item.taxRate : item.taxRate + "%") : "-";
+        const taxText = (row[3] !== "" && row[3] !== null)
+          ? (String(row[3]).includes("%") ? row[3] : row[3] + "%") : "-";
 
         resultDiv.innerHTML = `
           <div class="product-header">
             <div style="margin-bottom: 6px;">
-              <span class="badge ${orderBadgeClass}">発注: ${item.orderAvailable || "-"}</span>
-              <span class="badge badge-info">温度帯: ${item.tempZone || "-"}</span>
-              <span class="badge badge-info">ランク: ${item.assortmentRank || "-"}</span>
+              <span class="badge ${orderBadgeClass}">発注: ${row[11] || "-"}</span>
+              <span class="badge badge-info">温度帯: ${row[13] || "-"}</span>
+              <span class="badge badge-info">ランク: ${row[7] || "-"}</span>
             </div>
-            <div class="product-name">${item.name || "商品名なし"}</div>
-            <div class="sub-codes">JAN: ${item.jan} ／ SKU: ${item.sku || "-"}</div>
+            <div class="product-name">${row[1] || "商品名なし"}</div>
+            <div class="sub-codes">JAN: ${janCode} ／ SKU: ${row[0] || "-"}</div>
           </div>
           <table>
-            <tr><th>大分類コード</th><td>${item.majorCategory || "-"}</td></tr>
-            <tr><th>商品性格</th><td>${item.productTrait || "-"}</td></tr>
-            <tr><th>発注単位 / 入数</th><td>${item.orderUnit || "-"} ／ ${item.caseQty || "-"}</td></tr>
-            <tr><th>納品リードタイム</th><td>${item.leadTime || "-"}</td></tr>
+            <tr><th>大分類コード</th><td>${row[2] || "-"}</td></tr>
+            <tr><th>商品性格</th><td>${row[14] || "-"}</td></tr>
+            <tr><th>発注単位 / 入数</th><td>${row[6] || "-"} ／ ${row[12] || "-"}</td></tr>
+            <tr><th>納品リードタイム</th><td>${row[10] || "-"}</td></tr>
             <tr><th>消費(賞味)期限</th><td>${expiryText}</td></tr>
             <tr><th>陳列期間</th><td>${displayText}</td></tr>
             <tr><th>消費税率</th><td>${taxText}</td></tr>
@@ -160,7 +211,7 @@
     }
 
     window.onload = function() {
-      loadMasterData();
+      initMasterData();
       startScanner();
     };
   </script>
