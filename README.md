@@ -1,0 +1,2 @@
+# ogata_JAN_kobemaster
+JANコード読み取りとマスタ検索
