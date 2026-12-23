@@ -55,83 +55,11 @@
     const statusDiv = document.getElementById("data-status");
     const manualInput = document.getElementById("manual-jan");
     
-    let productMaster = {};
-    let isMasterLoaded = false;
     let lastScannedJan = "";
     let lastScanTime = 0;
 
-    // --- iPhone内データベース(IndexedDB)の操作関数 ---
-    function openDB() {
-      return new Promise((resolve, reject) => {
-        const req = indexedDB.open("JanMasterDB", 1);
-        req.onupgradeneeded = e => e.target.result.createObjectStore("store");
-        req.onsuccess = e => resolve(e.target.result);
-        req.onerror = e => reject(e);
-      });
-    }
-
-    async function saveToLocalDB(items) {
-      const db = await openDB();
-      return new Promise((resolve, reject) => {
-        const tx = db.transaction("store", "readwrite");
-        tx.objectStore("store").put(items, "masterData");
-        tx.oncomplete = () => resolve();
-        tx.onerror = e => reject(e);
-      });
-    }
-
-    async function loadFromLocalDB() {
-      const db = await openDB();
-      return new Promise((resolve, reject) => {
-        const tx = db.transaction("store", "readonly");
-        const req = tx.objectStore("store").get("masterData");
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = e => reject(e);
-      });
-    }
-
-    // --- 起動時のデータ読み込み処理 ---
-    async function initMasterData() {
-      try {
-        const cached = await loadFromLocalDB();
-        if (cached && Object.keys(cached).length > 0) {
-          productMaster = cached;
-          isMasterLoaded = true;
-          const count = Object.keys(productMaster).length;
-          statusDiv.innerHTML = `<span style="color:#137333;">● 高速待機中（${count}件）</span>`;
-          return; // ローカルにあれば通信せず即完了！
-        }
-      } catch (e) {
-        console.log("DB読み込みスキップ", e);
-      }
-      // 初回のみGASから取得
-      fetchFromGAS(false);
-    }
-
-    // --- GASから最新データを取得してiPhone内に保存 ---
-    function fetchFromGAS(isManualSync) {
-      statusDiv.innerHTML = `<span style="color:#d97706;">⏳ マスタ取得中...</span>`;
-      fetch(GAS_API_URL)
-        .then(res => res.json())
-        .then(async data => {
-          if (data.status === "success") {
-            productMaster = data.items;
-            isMasterLoaded = true;
-            await saveToLocalDB(productMaster);
-            const count = Object.keys(productMaster).length;
-            statusDiv.innerHTML = `<span style="color:#137333;">● 最新化完了（${count}件）</span>`;
-            if (isManualSync) alert(`最新の商品マスタ（${count}件）を保存しました！`);
-          } else {
-            statusDiv.innerHTML = `<span style="color:red;">データ取得エラー</span>`;
-          }
-        })
-        .catch(() => {
-          statusDiv.innerHTML = `<span style="color:red;">通信エラー</span>`;
-        });
-    }
-
-    // --- カメラ起動 ---
     function startScanner() {
+      statusDiv.innerHTML = `<span style="color:#137333;">● 20万件オンライン検索モード待機中</span>`;
       const html5QrCode = new Html5Qrcode("reader");
       const config = {
         fps: 15,
@@ -141,12 +69,12 @@
 
       html5QrCode.start({ facingMode: "environment" }, config, (decodedText) => {
         const now = Date.now();
-        if (decodedText === lastScannedJan && now - lastScanTime < 1500) return;
+        if (decodedText === lastScannedJan && now - lastScanTime < 2000) return;
         
         lastScannedJan = decodedText;
         lastScanTime = now;
         manualInput.value = decodedText;
-        showProduct(decodedText);
+        searchProductOnline(decodedText);
       }).catch(err => {
         resultDiv.innerHTML = `<div class="status-msg" style="color:red;">カメラ起動エラー: ${err}</div>`;
       });
@@ -156,64 +84,64 @@
       const jan = manualInput.value.trim();
       if (!jan) return;
       manualInput.blur();
-      showProduct(jan);
+      searchProductOnline(jan);
     }
 
     manualInput.addEventListener("keypress", function(e) {
       if (e.key === "Enter") searchManual();
     });
 
-    // --- 配列データから高速表示 ---
-    function showProduct(janCode) {
-      if (!isMasterLoaded) {
-        resultDiv.innerHTML = `<div class="status-msg">初回マスタ読み込み中です。数秒お待ちください...</div>`;
-        return;
-      }
+    // GASのTextFinderへ1件ずつ問い合わせる処理
+    function searchProductOnline(janCode) {
+      resultDiv.innerHTML = `<div class="status-msg">⏳ 検索中... (${janCode})</div>`;
 
-      const row = productMaster[janCode];
-      if (row) {
-        // 配列の順番: [0:SKU, 1:商品名, 2:大分類, 3:税率, 4:期限数, 5:期限単位, 6:発注単位, 7:ランク, 8:陳列数, 9:陳列単位, 10:LT, 11:発注可否, 12:入数, 13:温度帯, 14:商品性格]
-        const expiryText = (row[4] !== "" && row[4] !== null) ? `${row[4]} ${row[5] || ""}` : "-";
-        const displayText = (row[8] !== "" && row[8] !== null) ? `${row[8]} ${row[9] || ""}` : "-";
+      fetch(`${GAS_API_URL}?jan=${encodeURIComponent(janCode)}`)
+        .then(res => res.json())
+        .then(data => {
+          if (data.status === "success" && data.item) {
+            const row = data.item;
+            const expiryText = (row[4] !== "" && row[4] !== null) ? `${row[4]} ${row[5] || ""}` : "-";
+            const displayText = (row[8] !== "" && row[8] !== null) ? `${row[8]} ${row[9] || ""}` : "-";
 
-        const isNg = /不可|停止|×|✕|NG|0|禁止/.test(String(row[11]));
-        const orderBadgeClass = isNg ? "badge-ng" : "badge-ok";
+            const isNg = /不可|停止|×|✕|NG|0|禁止/.test(String(row[11]));
+            const orderBadgeClass = isNg ? "badge-ng" : "badge-ok";
 
-        const taxText = (row[3] !== "" && row[3] !== null)
-          ? (String(row[3]).includes("%") ? row[3] : row[3] + "%") : "-";
+            const taxText = (row[3] !== "" && row[3] !== null)
+              ? (String(row[3]).includes("%") ? row[3] : row[3] + "%") : "-";
 
-        resultDiv.innerHTML = `
-          <div class="product-header">
-            <div style="margin-bottom: 6px;">
-              <span class="badge ${orderBadgeClass}">発注: ${row[11] || "-"}</span>
-              <span class="badge badge-info">温度帯: ${row[13] || "-"}</span>
-              <span class="badge badge-info">ランク: ${row[7] || "-"}</span>
-            </div>
-            <div class="product-name">${row[1] || "商品名なし"}</div>
-            <div class="sub-codes">JAN: ${janCode} ／ SKU: ${row[0] || "-"}</div>
-          </div>
-          <table>
-            <tr><th>大分類コード</th><td>${row[2] || "-"}</td></tr>
-            <tr><th>商品性格</th><td>${row[14] || "-"}</td></tr>
-            <tr><th>発注単位 / 入数</th><td>${row[6] || "-"} ／ ${row[12] || "-"}</td></tr>
-            <tr><th>納品リードタイム</th><td>${row[10] || "-"}</td></tr>
-            <tr><th>消費(賞味)期限</th><td>${expiryText}</td></tr>
-            <tr><th>陳列期間</th><td>${displayText}</td></tr>
-            <tr><th>消費税率</th><td>${taxText}</td></tr>
-          </table>
-        `;
-      } else {
-        resultDiv.innerHTML = `
-          <div class="status-msg" style="color: #c5221f;">未登録の商品です</div>
-          <p style="text-align:center; margin:0;">JAN: <b>${janCode}</b></p>
-        `;
-      }
+            resultDiv.innerHTML = `
+              <div class="product-header">
+                <div style="margin-bottom: 6px;">
+                  <span class="badge ${orderBadgeClass}">発注: ${row[11] || "-"}</span>
+                  <span class="badge badge-info">温度帯: ${row[13] || "-"}</span>
+                  <span class="badge badge-info">ランク: ${row[7] || "-"}</span>
+                </div>
+                <div class="product-name">${row[1] || "商品名なし"}</div>
+                <div class="sub-codes">JAN: ${janCode} ／ SKU: ${row[0] || "-"}</div>
+              </div>
+              <table>
+                <tr><th>大分類コード</th><td>${row[2] || "-"}</td></tr>
+                <tr><th>商品性格</th><td>${row[14] || "-"}</td></tr>
+                <tr><th>発注単位 / 入数</th><td>${row[6] || "-"} ／ ${row[12] || "-"}</td></tr>
+                <tr><th>納品リードタイム</th><td>${row[10] || "-"}</td></tr>
+                <tr><th>消費(賞味)期限</th><td>${expiryText}</td></tr>
+                <tr><th>陳列期間</th><td>${displayText}</td></tr>
+                <tr><th>消費税率</th><td>${taxText}</td></tr>
+              </table>
+            `;
+          } else {
+            resultDiv.innerHTML = `
+              <div class="status-msg" style="color: #c5221f;">未登録の商品です</div>
+              <p style="text-align:center; margin:0;">JAN: <b>${janCode}</b></p>
+            `;
+          }
+        })
+        .catch(() => {
+          resultDiv.innerHTML = `<div class="status-msg" style="color:red;">通信エラーが発生しました</div>`;
+        });
     }
 
-    window.onload = function() {
-      initMasterData();
-      startScanner();
-    };
+    window.onload = startScanner;
   </script>
 </body>
 </html>
