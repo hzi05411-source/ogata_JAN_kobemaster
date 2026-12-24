@@ -37,6 +37,7 @@
   <h2>JANコード 高速商品照会</h2>
   <div class="status-bar">
     <span id="data-status">準備中...</span>
+    <span id="master-updated" style="font-size: 11px; color: #888;"></span>
   </div>
   <div id="reader"></div>
 
@@ -58,7 +59,18 @@
     let lastScanTime = 0;
 
     function startScanner() {
-      statusDiv.innerHTML = `<span style="color:#137333;">● オンライン検索モード待機中</span>`;
+      statusDiv.innerHTML = `<span style="color:#137333;">● オンライン検索モード</span>`;
+      
+      // マスタ１のQ1セルから更新日時を取得して小さく表示
+      fetch(`${GAS_API_URL}?action=get_update_time`)
+        .then(res => res.json())
+        .then(data => {
+          if (data.status === "success" && data.updateTime) {
+            document.getElementById("master-updated").textContent = `(更新: ${data.updateTime})`;
+          }
+        })
+        .catch(() => {});
+
       const html5QrCode = new Html5Qrcode("reader");
       const config = {
         fps: 15,
